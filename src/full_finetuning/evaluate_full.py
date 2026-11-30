@@ -39,6 +39,8 @@ def parse_args():
     parser.add_argument("--max_tokens", type=int, default=3000)
     parser.add_argument("--threshold", type=float, default=-3.0, help="Logit threshold for positive prediction")
     parser.add_argument("--dataset", choices=["spider", "spider_ent", "both"], default="both")
+    parser.add_argument("--dump_logits", default=None,
+                        help="Write raw per-candidate logits + gold to this JSON file (for threshold_sweep.py)")
     # Defaults to the repo root, resolved relative to this file so it does not
     # depend on the working directory the script is launched from.
     repo_root = Path(__file__).resolve().parents[2]
@@ -91,8 +93,9 @@ def _find_marker_positions(tokens: list[str]) -> tuple[list[int], list[int]]:
     return open_pos, close_pos
 
 
-def predict_schema(model, tokenizer, item: dict) -> dict[str, list[str]]:
-    pred_schema: dict[str, list[str]] = {}
+def collect_scores(model, tokenizer, item: dict) -> list[tuple[str, str, float]]:
+    """Run the model once and return (table, column, logit) for every candidate."""
+    scores: list[tuple[str, str, float]] = []
 
     for chunk in item["input"]:
         enc = tokenizer(
@@ -119,9 +122,16 @@ def predict_schema(model, tokenizer, item: dict) -> dict[str, list[str]]:
             )
 
         for (table, col), logit in zip(candidates[:n], logits.cpu().tolist()):
-            if logit >= LOGIT_THRESHOLD:
-                pred_schema.setdefault(table.lower(), []).append(col.lower())
+            scores.append((table.lower(), col.lower(), logit))
 
+    return scores
+
+
+def scores_to_schema(scores, threshold: float) -> dict[str, list[str]]:
+    pred_schema: dict[str, list[str]] = {}
+    for table, col, logit in scores:
+        if logit >= threshold:
+            pred_schema.setdefault(table, []).append(col)
     return pred_schema
 
 
@@ -164,6 +174,7 @@ def evaluate():
     print(f"Args: {args}")
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH)
     model = load_model(tokenizer)
+    dump: dict[str, list] = {}
 
     if args.dataset in ("spider", "both"):
         print("\nLoading Spider Dev …")
@@ -173,22 +184,34 @@ def evaluate():
         for item, question in tqdm(
             zip(spider_dev_data, spider_val), total=len(spider_val), desc="Spider Dev", dynamic_ncols=True
         ):
-            pred_schema = predict_schema(model, tokenizer, item)
+            scores = collect_scores(model, tokenizer, item)
+            pred_schema = scores_to_schema(scores, LOGIT_THRESHOLD)
             db_tables = spider_schema_ddls_and_candidates[question["db_id"]]
             preds_dev_no_bridge.append(pred_schema)
             preds_dev_bridged.append(add_missing_bridge_tables(pred_schema, db_tables))
             golds_dev.append(item["gold_schema"])
+            dump.setdefault("spider", []).append(
+                {"key": question["db_id"], "scores": scores, "gold": item["gold_schema"]})
 
     if args.dataset in ("spider_ent", "both"):
         print("\nLoading Spider-Ent …")
         spider_ent_data = get_spider_ent_data(tokenizer, MAX_TOKENS)
         preds_ent_no_bridge, preds_ent_bridged, golds_ent = [], [], []
         for item, question in tqdm(zip(spider_ent_data, spider_ent), total=len(spider_ent), desc="Spider-Ent", dynamic_ncols=True):
-            pred_schema = predict_schema(model, tokenizer, item)
+            scores = collect_scores(model, tokenizer, item)
+            pred_schema = scores_to_schema(scores, LOGIT_THRESHOLD)
             db_tables = ent_schema_with_parsed_candidates[question["data_asset"]]
             preds_ent_no_bridge.append(pred_schema)
             preds_ent_bridged.append(add_missing_bridge_tables(pred_schema, db_tables))
             golds_ent.append(get_ent_gold_schema(question))
+            dump.setdefault("spider_ent", []).append(
+                {"key": question["data_asset"], "scores": scores, "gold": golds_ent[-1]})
+
+    if args.dump_logits:
+        import json
+        with open(args.dump_logits, "w", encoding="utf-8") as f:
+            json.dump(dump, f, default=list)
+        print(f"\nLogits written to {args.dump_logits}")
 
     print(f"\n{'#'*40}\n#  Ohne Bridge-Tables\n{'#'*40}")
     if args.dataset in ("spider", "both"):

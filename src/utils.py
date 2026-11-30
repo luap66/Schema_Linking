@@ -355,40 +355,49 @@ def _pack_tables_into_chunks(tables_ddl_canditates: list, question_text: str, co
 
 
 def _pack_components_into_chunks(components: list, question_text: str, context_window: int, db_id, tokenizer=None,
-                                  overflow_stats: dict = None) -> list[dict]:
+                                  overflow_stats: dict = None, max_items: int = None,
+                                  pack_components: bool = True, pack_items: int = None) -> list[dict]:
     """Bin-packs whole foreign-key-connected components (see group_tables_by_fk_component) into chunks:
     as many complete components as fit are combined into one chunk, so unrelated small components still
     get packed densely together. A chunk boundary only ever falls inside a component when that single
     component alone does not fit into an (otherwise empty) chunk - in that case it is split table-by-table
-    via _pack_tables_into_chunks, same as before."""
+    via _pack_tables_into_chunks, same as before.
+    max_items limits the number of candidate columns per chunk (only used without context_window,
+    see _pack_tables_into_chunks); without it behaviour is unchanged.
+    pack_items (default: max_items) is the lower limit that applies only when SEVERAL components are
+    combined into one chunk; a single component may grow up to max_items. This keeps large components whole
+    while still producing several small chunks (for parallel calls) instead of one big merged one.
+    pack_components=False: every component gets its own chunk(s) and is never combined with another one
+    (more, smaller chunks - useful to parallelise calls); a component is still split if it alone is too large."""
     schema_linker_inputs = []
+    if not pack_components:
+        for component in components:
+            schema_linker_inputs.extend(
+                _pack_tables_into_chunks(component, question_text, context_window, db_id, tokenizer, overflow_stats, max_items)
+            )
+        return schema_linker_inputs
+    merge_limit = max_items if pack_items is None else pack_items
     pending = []  # tables of whole components accumulated so far that still fit together in one chunk
     for component in components:
-        candidate = pending + component
-        if len(_pack_tables_into_chunks(candidate, question_text, context_window, db_id, tokenizer)) <= 1:
-            pending = candidate
+        if pending and len(_pack_tables_into_chunks(pending + component, question_text, context_window, db_id,
+                                                    tokenizer, None, merge_limit)) <= 1:
+            pending = pending + component
             continue
         if pending:
             schema_linker_inputs.extend(
-                _pack_tables_into_chunks(pending, question_text, context_window, db_id, tokenizer, overflow_stats)
+                _pack_tables_into_chunks(pending, question_text, context_window, db_id, tokenizer, overflow_stats, max_items)
             )
-        if len(_pack_tables_into_chunks(component, question_text, context_window, db_id, tokenizer)) <= 1:
-            pending = component
-        else:
-            # This single component alone already overflows a chunk - split it internally.
-            schema_linker_inputs.extend(
-                _pack_tables_into_chunks(component, question_text, context_window, db_id, tokenizer, overflow_stats)
-            )
-            pending = []
+        pending = component  # if it alone exceeds max_items it is split when flushed
     if pending:
         schema_linker_inputs.extend(
-            _pack_tables_into_chunks(pending, question_text, context_window, db_id, tokenizer, overflow_stats)
+            _pack_tables_into_chunks(pending, question_text, context_window, db_id, tokenizer, overflow_stats, max_items)
         )
     return schema_linker_inputs
 
 
 def create_schema_linker_input(tables_ddl_canditates: list, question_text: str, context_window: int, db_id, tokenizer=None,
-                               overflow_stats: dict = None, relation_aware: bool = False, max_items: int = None) -> list:
+                               overflow_stats: dict = None, relation_aware: bool = False, max_items: int = None,
+                               pack_components: bool = True, pack_items: int = None) -> list:
     """Builds schema linker inputs for a single question. Splits the database schema into multiple
     chunks if the full schema exceeds the context window size.
 
@@ -410,11 +419,12 @@ def create_schema_linker_input(tables_ddl_canditates: list, question_text: str, 
         raise ValueError("context_window is required when a tokenizer is given")
 
     trial = _pack_tables_into_chunks(tables_ddl_canditates, question_text, context_window, db_id, tokenizer, overflow_stats, max_items)
-    if not relation_aware or len(trial) <= 1:
+    if not relation_aware or (len(trial) <= 1 and pack_components and pack_items is None):
         return trial
 
     components = group_tables_by_fk_component(tables_ddl_canditates)
-    return _pack_components_into_chunks(components, question_text, context_window, db_id, tokenizer, overflow_stats)
+    return _pack_components_into_chunks(components, question_text, context_window, db_id, tokenizer, overflow_stats, max_items,
+                                      pack_components, pack_items)
 
 def get_gold_schema(query:str, db_tables):
     gold_schema = parse_orig_sql(query)
