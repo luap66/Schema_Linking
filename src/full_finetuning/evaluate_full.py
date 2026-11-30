@@ -165,6 +165,24 @@ def _print_metrics(name: str, m: dict) -> None:
     print(f"  (TP={m['tp']}, Pred={m['pred']}, Gold={m['gold']})")
 
 
+def save_dump(name: str, rows: list) -> None:
+    """Write one dataset's logits into --dump_logits, keeping other datasets already in the file.
+
+    Called right after each dataset so an OOM on the second one does not lose the first.
+    """
+    if not args.dump_logits:
+        return
+    import json
+    data = {}
+    if os.path.exists(args.dump_logits):
+        with open(args.dump_logits, encoding="utf-8") as f:
+            data = json.load(f)
+    data[name] = rows
+    with open(args.dump_logits, "w", encoding="utf-8") as f:
+        json.dump(data, f, default=list)
+    print(f"\nLogits for '{name}' written to {args.dump_logits}")
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -192,6 +210,7 @@ def evaluate():
             golds_dev.append(item["gold_schema"])
             dump.setdefault("spider", []).append(
                 {"key": question["db_id"], "scores": scores, "gold": item["gold_schema"]})
+        save_dump("spider", dump["spider"])
 
     if args.dataset in ("spider_ent", "both"):
         print("\nLoading Spider-Ent …")
@@ -206,12 +225,7 @@ def evaluate():
             golds_ent.append(get_ent_gold_schema(question))
             dump.setdefault("spider_ent", []).append(
                 {"key": question["data_asset"], "scores": scores, "gold": golds_ent[-1]})
-
-    if args.dump_logits:
-        import json
-        with open(args.dump_logits, "w", encoding="utf-8") as f:
-            json.dump(dump, f, default=list)
-        print(f"\nLogits written to {args.dump_logits}")
+        save_dump("spider_ent", dump["spider_ent"])
 
     print(f"\n{'#'*40}\n#  Ohne Bridge-Tables\n{'#'*40}")
     if args.dataset in ("spider", "both"):
