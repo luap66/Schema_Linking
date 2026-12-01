@@ -113,6 +113,7 @@ pycparser==3.0
 pydantic==2.13.4
 pydantic_core==2.46.4
 Pygments==2.20.0
+PyMySQL==1.2.4
 pyparsing==3.3.2
 pyreadline3==3.5.4
 python-dateutil==2.9.0.post0

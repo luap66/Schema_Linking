@@ -11,3 +11,5 @@ models
 notes
 schema_linking.egg-info
 src/analysis/results
+# BEAVER (gated, lokal per download_beaver.py)
+data/beaver/
